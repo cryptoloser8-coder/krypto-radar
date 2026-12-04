@@ -65,6 +65,9 @@ const DEFAULTS = {
     chains: [],
     nft: true,
     nftMinScore: 50,
+    // Wiadomości o alertach na Telegram. false = bot pracuje w tle: wszystko jest zapisywane i mierzone,
+    // ale nic nie przychodzi (alerty, NFT, Robinhood, pilnowanie źródeł). Komendy działają dalej.
+    telegram: true,
   },
   // Wczesne sygnały (zakres A): po migracji z krzywej, z realną płynnością.
   early: {
@@ -351,6 +354,8 @@ function memeHeat(metas) {
 const telegramReady = () => !!(cfg.telegram.token && cfg.telegram.chatId);
 // Solana wyciszona: alerty zapisywane i mierzone, ale bez wiadomości na Telegram.
 const solMuted = (chain) => chain === 'solana' && !(cfg.solana && cfg.solana.telegram);
+// /ustaw powiadomienia wył. – żadnych wiadomości o alertach, tylko zapis i pomiar w tle.
+const tgQuiet = () => cfg.alerts.telegram === false;
 const solApart = () => !cfg.solana || cfg.solana.separate !== false;
 // Czy token/alert z tej sieci należy do głównego widoku (Solana osobno).
 const mainScope = (chain) => !(solApart() && chain === 'solana');
@@ -408,7 +413,7 @@ async function tokenAlerts(tokens, now, kind) {
     // Osobna przerwa (r:), żeby odrzucenie nie blokowało prawdziwego alertu, gdy token się uspokoi.
     const rej = early ? null : lateGate(t, cfg.alerts.gate);
     if (rej && state.alerted['r:' + t.key] && now - state.alerted['r:' + t.key] < cool) continue;
-    const muted = !rej && solMuted(t.chain);
+    const muted = !rej && (tgQuiet() || solMuted(t.chain));
     if ((rej ? nr : muted ? nm : n) >= max) continue;
     // Telegram tokena sprawdzamy tuż przed alertem (jedno–dwa szybkie zapytania), żeby był w wiadomości.
     const tl = t.socials && t.socials.telegram;
@@ -442,7 +447,7 @@ async function tokenAlerts(tokens, now, kind) {
       log('Nie mogę zapisać alertu w dzienniku: ' + e.message);
     }
     writeDetail(entry);
-    log(`${early ? 'Wczesny sygnał' : 'Alert'}: ${t.symbol} (${t.chain}), wynik ${Math.round(score)}${rej ? ` – odrzucony (${rej}), tylko zapis` : muted ? ' – wyciszony (Solana, tylko zapis)' : res.sent ? ' – wysłano na Telegram' : ' – ' + res.error}`);
+    log(`${early ? 'Wczesny sygnał' : 'Alert'}: ${t.symbol} (${t.chain}), wynik ${Math.round(score)}${rej ? ` – odrzucony (${rej}), tylko zapis` : muted ? (tgQuiet() ? ' – wyciszony (powiadomienia wył., tylko zapis)' : ' – wyciszony (Solana, tylko zapis)') : res.sent ? ' – wysłano na Telegram' : ' – ' + res.error}`);
     if (rej) nr++;
     else if (muted) nm++;
     else n++;
@@ -462,7 +467,7 @@ async function rhAlerts(tokens, now) {
     if (state.alerted[mark]) continue;
     if (rhNewWhy(t, now, R)) continue;
     state.alerted[mark] = now;
-    const muted = !(R.telegram && cfg.alerts.enabled);
+    const muted = !(R.telegram && cfg.alerts.enabled && !tgQuiet());
     const res = muted ? { sent: false, error: null } : await deliver(tg.rhAlert(t), { alert: true });
     const entry = pushAlert({
       at: now, type: 'token', kind: 'rh', key: t.key, chain: t.chain, address: t.address, symbol: t.symbol, name: t.name,
@@ -883,20 +888,21 @@ async function scanNfts() {
           retry.add(c.slug);
           continue;
         }
-        const res = await deliver(tg.nftAlert(c), { alert: true });
-        if (!res.sent && telegramReady()) {
+        const muted = tgQuiet();
+        const res = muted ? { sent: false, error: null } : await deliver(tg.nftAlert(c), { alert: true });
+        if (!muted && !res.sent && telegramReady()) {
           log(`Nie wysłano alertu NFT ${c.name}: ${res.error} – ponowię przy następnym skanie NFT`);
           retry.add(c.slug);
           continue;
         }
-        const entry = pushAlert({ at: now, type: 'nft', key: 'nft:' + c.slug, symbol: c.name, name: c.name, chain: c.chain, score: c.s.score, risk: c.s.risk, url: c.url, sent: res.sent, error: res.error });
+        const entry = pushAlert({ at: now, type: 'nft', key: 'nft:' + c.slug, symbol: c.name, name: c.name, chain: c.chain, score: c.s.score, risk: c.s.risk, url: c.url, sent: res.sent, error: res.error, ...(muted ? { muted: 1 } : {}) });
         logSafe({
-          t: 'call', id: entry.id, at: now, iso: new Date(now).toISOString(), type: 'nft', sent: res.sent, error: res.error || null,
+          t: 'call', id: entry.id, at: now, iso: new Date(now).toISOString(), type: 'nft', sent: res.sent, error: res.error || null, ...(muted ? { muted: 1 } : {}),
           symbol: c.name, name: c.name, slug: c.slug, chain: c.chain, url: c.url, score: c.s.score, threshold: cfg.alerts.nftMinScore, risk: c.s.risk, flags: c.s.flags,
           price: null, floor: c.floor, currency: c.symbol, sales1d: c.sales1d, vol1d: c.vol1d, vol7d: c.vol7d, owners: c.owners, rank1h: c.rank1h || null, rank1d: c.rank1d || null,
         });
         writeDetail(entry);
-        log(`Alert NFT: ${c.name}, wynik ${Math.round(c.s.score)}${res.sent ? ' – wysłano na Telegram' : ' – ' + res.error}`);
+        log(`Alert NFT: ${c.name}, wynik ${Math.round(c.s.score)}${muted ? ' – wyciszony (powiadomienia wył., tylko zapis)' : res.sent ? ' – wysłano na Telegram' : ' – ' + res.error}`);
         n++;
       }
     }
@@ -958,7 +964,7 @@ async function cycle() {
   }
   try {
     await maybeBackup();
-    if (cfg.health.enabled && telegramReady()) for (const msg of health.check([...status.values()])) await deliver(msg);
+    if (cfg.health.enabled && !tgQuiet() && telegramReady()) for (const msg of health.check([...status.values()])) await deliver(msg);
   } catch (e) {
     log('Błąd kopii lub pilnowania: ' + e.message);
   } finally {
@@ -1090,7 +1096,7 @@ function statusText() {
   const bad = [...status.values()].filter((x) => !x.ok);
   const line = (t, sc) => `• ${tgEsc(t.symbol)} (${tgEsc(t.chain)}) ${Math.round(sc)}`;
   const out = [
-    '<b>Krypto Radar</b> ' + (cfg.alerts.enabled ? '– alerty włączone' : '– ⏸ alerty wstrzymane'),
+    '<b>Krypto Radar</b> ' + (!cfg.alerts.enabled ? '– ⏸ alerty wstrzymane' : tgQuiet() ? '– 🔕 praca w tle (bez powiadomień, /ustaw powiadomienia wł. je włącza)' : '– alerty włączone'),
     snapshot.scannedAt ? `Ostatni skan ${clockPl(snapshot.scannedAt)} (nr ${snapshot.scans}), ${toks.length} tokenów` : 'Pierwszy skan jeszcze trwa',
     bad.length ? `⚠️ Nie odpowiada: ${tgEsc(bad.map((x) => x.name).join(', '))}` : 'Wszystkie źródła działają',
   ];
@@ -1108,7 +1114,7 @@ function statusText() {
   const R = Object.assign({}, RH_DEFAULTS, cfg.robinhood || {});
   if (R.enabled) {
     const rh = state.alerts.filter((a) => Date.now() - a.at < 24 * 3.6e6 && a.kind === 'rh').length;
-    out.push(`Nowe na Robinhood (${R.telegram ? 'z powiadomieniami' : 'tylko pomiar w tle'}): ${rh} w 24 h – /wyniki robinhood`);
+    out.push(`Nowe na Robinhood (${R.telegram && !tgQuiet() ? 'z powiadomieniami' : 'tylko pomiar w tle'}): ${rh} w 24 h – /wyniki robinhood`);
   }
   if (cfg.publish.enabled && lastPublish) out.push(`Strona zaktualizowana ${clockPl(lastPublish)}` + (siteUrl() ? `: ${siteUrl()}` : ''));
   return out.join('\n');
@@ -1281,6 +1287,7 @@ function applyConfig(body) {
   };
   if (typeof a.enabled === 'boolean') cfg.alerts.enabled = a.enabled;
   if (typeof a.nft === 'boolean') cfg.alerts.nft = a.nft;
+  if (typeof a.telegram === 'boolean') cfg.alerts.telegram = a.telegram;
   if (typeof a.allowBondingCurve === 'boolean') cfg.alerts.allowBondingCurve = a.allowBondingCurve;
   set('minScore', numIn(a.minScore, 1, 100));
   set('nftMinScore', numIn(a.nftMinScore, 1, 100));
