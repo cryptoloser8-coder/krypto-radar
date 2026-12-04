@@ -522,6 +522,25 @@ async function integration() {
       await sleep(250);
     }
 
+    // Praca w tle: /ustaw powiadomienia wył. – bez wiadomości o alertach, komendy dalej odpowiadają; /status to pokazuje.
+    const nSent5 = (await fetch(base + '/__sent').then((r) => r.json())).length;
+    for (const c of ['/ustaw powiadomienia wył.', '/status', '/ustawienia']) await tgSay(424242, c);
+    let w5 = [];
+    for (let i = 0; i < 60 && w5.length < 3; i++) {
+      await sleep(250);
+      w5 = (await fetch(base + '/__sent').then((r) => r.json())).slice(nSent5);
+    }
+    assert.ok(w5.length === 3 && /^✅/.test(w5[0].text) && /wył\./.test(w5[0].text), JSON.stringify(w5.map((m) => m.text.slice(0, 80))));
+    assert.ok(/🔕 praca w tle/.test(w5[1].text) && /tylko pomiar w tle/.test(w5[1].text), w5[1].text);
+    assert.ok(/<code>powiadomienia<\/code> = wył\./.test(w5[2].text), w5[2].text);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).alerts.telegram, false);
+    await tgSay(424242, '/ustaw powiadomienia wł.');
+    for (let i = 0; i < 60; i++) {
+      if (JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).alerts.telegram === true) break;
+      await sleep(250);
+    }
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).alerts.telegram, true);
+
     // Alerty do grupy: /tutaj w temacie grupy (tylko z konta właściciela), komendy obcych i do innych botów pomijane.
     const tgPush = (o) => fetch(`${base}/__tgpush?` + new URLSearchParams(o));
     const waitSent = async (from, n = 1) => {
